@@ -10,7 +10,9 @@ Validates that:
   and an unrecognized unit yields unknown_units rather than a guess
 - version handling distinguishes missing / unsupported, and scores 0.2 and
   0.2.1 alike
-- a 100%-failure report fails a max_failure_ratio gate
+- a 100%-failure report fails a max_failure_ratio gate; a ratio rejection
+  says why, a ratio that cannot be evaluated is indeterminate, and failures
+  with no max_failure_ratio yield a failures_not_gated warning
 - discover_agent_analysis_input ignores the v0.1 sibling
 - multiple reports label by stage and aggregate goodput throughput as a max
 - write_agent_session_workspace produces exactly the expected files, all
@@ -22,6 +24,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
+import pytest
 import yaml
 
 from llmdbenchmark.agent import (
@@ -168,6 +171,84 @@ def test_full_failure_report_fails_max_failure_ratio_gate(tmp_path):
     gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=0.1, units="s")
     result = score_slo_goodput([path], [gate], max_failure_ratio=0.5)
     assert result.reports[0].verdict == "fail"
+
+
+# Failure handling at the public seam, one row per case: the verdict, the
+# diagnostic code that explains it (exact message prefix), and whether the
+# report still counts toward slo_goodput_output_token_rate.
+@pytest.mark.parametrize(
+    ("failures", "max_failure_ratio", "verdict", "code", "message"),
+    [
+        (0, None, "pass", None, None),
+        (1, None, "pass", "failures_not_gated", "1/100 requests failed"),
+        (99, None, "pass", "failures_not_gated", "99/100 requests failed"),
+        (5, 0.05, "pass", None, None),
+        (6, 0.05, "fail", "failure_ratio_exceeded", "6/100 requests failed"),
+        (1, 0.0, "fail", "failure_ratio_exceeded", "1/100 requests failed"),
+        (None, 0.05, "indeterminate", "missing_failure_ratio", "cannot evaluate"),
+    ],
+)
+def test_failed_requests_set_verdict_and_diagnostic(
+    tmp_path, failures, max_failure_ratio, verdict, code, message
+):
+    example = yaml.safe_load(EXAMPLE_REPORT.read_text())
+    requests = example["results"]["request_performance"]["aggregate"]["requests"]
+    requests["total"] = 100
+    requests["failures"] = failures
+    path = _write_report(tmp_path, "report.yaml", example)
+    gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=0.1, units="s")
+
+    result = score_slo_goodput([path], [gate], max_failure_ratio=max_failure_ratio)
+
+    assert result.reports[0].verdict == verdict
+    failure_codes = {
+        "failures_not_gated",
+        "failure_ratio_exceeded",
+        "missing_failure_ratio",
+    }
+    flagged = [d for d in result.slo_scoring_diagnostics if d.code in failure_codes]
+    if code is None:
+        assert flagged == []
+    else:
+        assert [d.code for d in flagged] == [code]
+        assert flagged[0].message.startswith(f"{path}: {message}")
+    if verdict == "pass":
+        assert result.slo_goodput_output_token_rate is not None
+    else:
+        assert result.slo_goodput_output_token_rate is None
+
+
+# A requested failure gate that cannot run must not let a report win the
+# goodput max: the higher-throughput stage has no failure count, so the
+# headline comes from the stage that was checked.
+def test_unevaluable_failure_gate_excluded_from_goodput_max(tmp_path):
+    example = yaml.safe_load(EXAMPLE_REPORT.read_text())
+    checked = copy.deepcopy(example)
+    checked["scenario"]["load"]["standardized"]["stage"] = 1
+    checked["results"]["request_performance"]["aggregate"]["requests"].update(
+        {"total": 100, "failures": 0}
+    )
+    checked["results"]["request_performance"]["aggregate"]["throughput"][
+        "output_token_rate"
+    ]["mean"] = 1000.0
+    unchecked = copy.deepcopy(example)
+    unchecked["scenario"]["load"]["standardized"]["stage"] = 2
+    unchecked["results"]["request_performance"]["aggregate"]["requests"].update(
+        {"total": 100, "failures": None}
+    )
+    unchecked["results"]["request_performance"]["aggregate"]["throughput"][
+        "output_token_rate"
+    ]["mean"] = 3000.0
+    paths = [
+        _write_report(tmp_path, "stage1.yaml", checked),
+        _write_report(tmp_path, "stage2.yaml", unchecked),
+    ]
+    gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=0.1, units="s")
+
+    result = score_slo_goodput(paths, [gate], max_failure_ratio=0.05)
+
+    assert [r.verdict for r in result.reports] == ["pass", "indeterminate"]
+    assert result.slo_goodput_output_token_rate == 1000.0
 
 
 # The shipped example with no version, with version "0.2", and with version

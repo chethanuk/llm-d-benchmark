@@ -1356,7 +1356,8 @@ Four entry points cover the whole surface:
   `config/`.
 - `score_slo_goodput(agent_analysis_input, gates, ...)` -- scores
   benchmark-report v0.2 files against caller-supplied SLO Gates. It ships
-  with no default thresholds.
+  with no default thresholds, and ignores `requests.failures` for the
+  verdict unless `max_failure_ratio` is passed.
 - `write_agent_session_workspace(...)` -- the package's only I/O, writing
   the four Agent Session Workspace files under a caller-supplied session
   root.

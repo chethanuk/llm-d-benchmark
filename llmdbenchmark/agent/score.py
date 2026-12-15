@@ -324,7 +324,23 @@ def _score_report(
             failure_ratio = requests.failures / requests.total
             if failure_ratio > max_failure_ratio:
                 verdict = "fail"
+                diagnostics.append(
+                    Diagnostic(
+                        severity="info",
+                        code="failure_ratio_exceeded",
+                        message=(
+                            f"{report_str}: {requests.failures}/{requests.total} "
+                            f"requests failed, above max_failure_ratio "
+                            f"{max_failure_ratio}"
+                        ),
+                        subject=report_str,
+                    )
+                )
         else:
+            # The caller asked for a failure gate and it could not run; a
+            # "pass" here would let the report into the goodput max unchecked.
+            if verdict == "pass":
+                verdict = "indeterminate"
             diagnostics.append(
                 Diagnostic(
                     severity="warning",
@@ -336,6 +352,22 @@ def _score_report(
                     subject=report_str,
                 )
             )
+    elif requests is not None and requests.total and requests.failures:
+        # Latency percentiles cover successful requests only, so the gates
+        # above can pass on a run where many requests failed, and that run
+        # can set slo_goodput_output_token_rate. Nothing gates it; say so.
+        diagnostics.append(
+            Diagnostic(
+                severity="warning",
+                code="failures_not_gated",
+                message=(
+                    f"{report_str}: {requests.failures}/{requests.total} requests "
+                    f"failed and no max_failure_ratio was supplied; the verdict "
+                    f"does not account for them"
+                ),
+                subject=report_str,
+            )
+        )
 
     throughput = getattr(aggregate, "throughput", None) if aggregate else None
     output_token_rate_mean = None

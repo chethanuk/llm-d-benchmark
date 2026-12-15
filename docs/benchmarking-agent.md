@@ -196,6 +196,16 @@ converted before `0.2.1`, which validate unchanged under it) are scored
 alike. Reports whose `version` field is absent or anything else produce
 `missing_report_version` or `unsupported_report_version` respectively.
 
+Harnesses compute latency percentiles over successful requests only, so a
+report can pass every gate while most of its requests failed, and its
+throughput can then become `slo_goodput_output_token_rate`. Pass
+`max_failure_ratio` to fail such reports; a rejected report gets a
+`failure_ratio_exceeded` diagnostic, and a report without
+`requests.{total,failures}` scores `indeterminate` with
+`missing_failure_ratio`. Without `max_failure_ratio` the verdict ignores
+`requests.failures`, and any report with failures gets a
+`failures_not_gated` warning naming the count.
+
 **This is gate-at-percentile plus the passing reports' throughput, not
 per-request SLO attainment.** benchmark-report v0.2 stores aggregates
 only; true per-request goodput would need `per_request_lifecycle_metrics.json`,
