@@ -10,7 +10,9 @@ Validates that:
   and an unrecognized unit yields unknown_units rather than a guess
 - version handling distinguishes missing / unsupported, and scores 0.2 and
   0.2.1 alike
-- a 100%-failure report fails a max_failure_ratio gate
+- a 100%-failure report fails a max_failure_ratio gate; a ratio rejection
+  says why, and a ratio that cannot be evaluated turns a pass (not a fail)
+  into indeterminate and cannot set the goodput
 - discover_agent_analysis_input ignores the v0.1 sibling
 - multiple reports label by stage and aggregate goodput throughput as a max
 - write_agent_session_workspace produces exactly the expected files, all
@@ -22,6 +24,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
+import pytest
 import yaml
 
 from llmdbenchmark.agent import (
@@ -168,6 +171,160 @@ def test_full_failure_report_fails_max_failure_ratio_gate(tmp_path):
     gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=0.1, units="s")
     result = score_slo_goodput([path], [gate], max_failure_ratio=0.5)
     assert result.reports[0].verdict == "fail"
+
+
+# The shipped example (p95 TTFT 0.045s) with its request counts replaced,
+# scored against a TTFT gate that passes (0.1s) or fails (0.01s). A failure
+# gate the caller asked for but that cannot be evaluated must not leave the
+# report passing, must not hide a gate that already failed, and a report
+# rejected by the ratio must say why.
+@pytest.mark.parametrize(
+    ("ttft_s", "max_ratio", "requests", "verdict", "code", "message"),
+    [
+        (0.1, 0.05, {"total": 100, "failures": 5}, "pass", None, None),
+        (
+            0.1,
+            0.05,
+            {"total": 100, "failures": 6},
+            "fail",
+            "failure_ratio_exceeded",
+            "6/100 requests failed, above max_failure_ratio 0.05",
+        ),
+        (0.1, 0, {"total": 100, "failures": 0}, "pass", None, None),
+        (
+            0.1,
+            0,
+            {"total": 100, "failures": 1},
+            "fail",
+            "failure_ratio_exceeded",
+            "1/100 requests failed, above max_failure_ratio 0",
+        ),
+        (0.1, 1, {"total": 100, "failures": 100}, "pass", None, None),
+        (0.1, None, {"total": 100}, "pass", None, None),
+        (
+            0.1,
+            0.05,
+            {"total": 100},
+            "indeterminate",
+            "missing_failure_ratio",
+            "requests.failures missing or requests.total zero",
+        ),
+        (
+            0.1,
+            0.05,
+            {"total": 100, "failures": None},
+            "indeterminate",
+            "missing_failure_ratio",
+            "requests.failures missing or requests.total zero",
+        ),
+        (
+            0.1,
+            0.05,
+            {"total": 0, "failures": 0},
+            "indeterminate",
+            "missing_failure_ratio",
+            "requests.failures missing or requests.total zero",
+        ),
+        (
+            0.1,
+            0.05,
+            None,
+            "indeterminate",
+            "missing_failure_ratio",
+            "requests.failures missing or requests.total zero",
+        ),
+        (
+            0.01,
+            0.05,
+            {"total": 100},
+            "fail",
+            "missing_failure_ratio",
+            "requests.failures missing or requests.total zero",
+        ),
+        (
+            0.01,
+            0.05,
+            {"total": 100, "failures": 6},
+            "fail",
+            "failure_ratio_exceeded",
+            "6/100 requests failed, above max_failure_ratio 0.05",
+        ),
+    ],
+    ids=[
+        "at-limit",
+        "over-limit",
+        "zero-limit-no-failures",
+        "zero-limit-one-failure",
+        "limit-one-all-failed",
+        "unset-failures-absent",
+        "failures-absent",
+        "failures-null",
+        "total-zero",
+        "no-requests",
+        "ttft-failed-and-failures-absent",
+        "ttft-failed-and-over-limit",
+    ],
+)
+def test_max_failure_ratio_verdict_and_diagnostic(
+    tmp_path, ttft_s, max_ratio, requests, verdict, code, message
+):
+    example = yaml.safe_load(EXAMPLE_REPORT.read_text())
+    aggregate = example["results"]["request_performance"]["aggregate"]
+    if requests is None:
+        del aggregate["requests"]
+    else:
+        aggregate["requests"] = requests
+    path = _write_report(tmp_path, "report.yaml", example)
+    gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=ttft_s, units="s")
+
+    result = score_slo_goodput([path], [gate], max_failure_ratio=max_ratio)
+
+    assert result.reports[0].verdict == verdict
+    failure_diags = [
+        d
+        for d in result.slo_scoring_diagnostics
+        if d.code in ("failure_ratio_exceeded", "missing_failure_ratio")
+    ]
+    if code is None:
+        assert failure_diags == []
+    else:
+        severity = "info" if code == "failure_ratio_exceeded" else "warning"
+        assert [(d.code, d.severity, d.subject) for d in failure_diags] == [
+            (code, severity, str(path))
+        ]
+        assert message in failure_diags[0].message
+    if verdict == "pass":
+        assert result.slo_goodput_output_token_rate is not None
+    else:
+        assert result.slo_goodput_output_token_rate is None
+
+
+# A sweep where the faster stage has no failure count: with a failure gate
+# requested, the headline must come from the stage that was checked.
+def test_unchecked_stage_does_not_set_slo_goodput(tmp_path):
+    example = yaml.safe_load(EXAMPLE_REPORT.read_text())
+    paths = []
+    for stage, requests, rate in (
+        (1, {"total": 100, "failures": 0}, 1000.0),
+        (2, {"total": 100}, 3000.0),
+    ):
+        report = copy.deepcopy(example)
+        report["scenario"]["load"]["standardized"]["stage"] = stage
+        aggregate = report["results"]["request_performance"]["aggregate"]
+        aggregate["requests"] = requests
+        aggregate["throughput"]["output_token_rate"]["mean"] = rate
+        paths.append(_write_report(tmp_path, f"stage{stage}.yaml", report))
+    gate = SloGate(metric=SloMetric.TIME_TO_FIRST_TOKEN, threshold=0.1, units="s")
+
+    result = score_slo_goodput(paths, [gate], max_failure_ratio=0.05)
+
+    assert [r.verdict for r in result.reports] == ["pass", "indeterminate"]
+    assert result.slo_goodput_output_token_rate == 1000.0
+    assert [
+        d.subject
+        for d in result.slo_scoring_diagnostics
+        if d.code == "missing_failure_ratio"
+    ] == [str(paths[1])]
 
 
 # The shipped example with no version, with version "0.2", and with version

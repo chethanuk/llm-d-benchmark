@@ -196,6 +196,15 @@ converted before `0.2.1`, which validate unchanged under it) are scored
 alike. Reports whose `version` field is absent or anything else produce
 `missing_report_version` or `unsupported_report_version` respectively.
 
+`max_failure_ratio` is optional and takes a number between 0 and 1. When
+it is set, a report whose `requests.failures / requests.total` is above it
+fails, with a `failure_ratio_exceeded` diagnostic. A report with no
+`requests.failures` or a zero `requests.total` gets `missing_failure_ratio`
+and, like a missing percentile, scores `indeterminate` unless a gate already
+failed it, so it cannot set `slo_goodput_output_token_rate`. With no SLO
+Gates the ratio can fail a report but cannot make it pass. Without
+`max_failure_ratio` the verdict ignores failed requests.
+
 **This is gate-at-percentile plus the passing reports' throughput, not
 per-request SLO attainment.** benchmark-report v0.2 stores aggregates
 only; true per-request goodput would need `per_request_lifecycle_metrics.json`,

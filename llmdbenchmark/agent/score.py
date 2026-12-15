@@ -324,14 +324,30 @@ def _score_report(
             failure_ratio = requests.failures / requests.total
             if failure_ratio > max_failure_ratio:
                 verdict = "fail"
+                diagnostics.append(
+                    Diagnostic(
+                        severity="info",
+                        code="failure_ratio_exceeded",
+                        message=(
+                            f"{report_str}: {requests.failures}/{requests.total} "
+                            f"requests failed, above max_failure_ratio "
+                            f"{max_failure_ratio}"
+                        ),
+                        subject=report_str,
+                    )
+                )
         else:
+            # Same rule as a missing percentile: a gate the caller asked for
+            # that cannot be evaluated is indeterminate, never a pass.
+            if verdict == "pass":
+                verdict = "indeterminate"
             diagnostics.append(
                 Diagnostic(
                     severity="warning",
                     code="missing_failure_ratio",
                     message=(
                         f"{report_str}: cannot evaluate max_failure_ratio, "
-                        f"requests.{{total,failures}} missing"
+                        f"requests.failures missing or requests.total zero"
                     ),
                     subject=report_str,
                 )
